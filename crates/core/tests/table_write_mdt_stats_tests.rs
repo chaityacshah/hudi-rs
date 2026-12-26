@@ -23,20 +23,21 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow_array::{Int64Array, RecordBatch, StringArray};
+use arrow_array::{ArrayRef, Float32Array, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use hudi_core::config::HudiConfigs;
 use hudi_core::config::table::{HudiTableConfig, TableTypeValue};
 use hudi_core::error::CoreError;
 use hudi_core::file_group::log_file::scanner::{HFileRecordGroup, LogFileScanner, ScanResult};
 use hudi_core::hfile::HFileReader;
+use hudi_core::metadata::commit::HoodieCommitMetadata;
 use hudi_core::metadata::table::encode::{
     ColumnStatValue, ColumnStatsMetadata, decode_column_stats_entry,
 };
 use hudi_core::metadata::table::hash::{column_stats_index_key, partition_stats_index_key};
 use hudi_core::metadata::table::records::{FilesPartitionRecord, decode_files_partition_record};
 use hudi_core::storage::Storage;
-use hudi_core::table::Table;
+use hudi_core::table::{ReadOptions, Table};
 use hudi_core::timeline::InstantRange;
 use tempfile::tempdir;
 use url::Url;
@@ -806,4 +807,54 @@ async fn test_write_rejects_partitioned_record_index() {
         "{err}"
     );
     assert_eq!(timeline_file_count(dir.path()), instants);
+}
+
+/// Column stats hold the old float bounds, which must be converted as the rows are.
+#[tokio::test]
+async fn test_a_column_changed_to_decimal_prunes_by_its_converted_bounds() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let mut table = Table::create(path)
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(StringArray::from(vec!["a"])) as ArrayRef),
+        ("f", Arc::new(Float32Array::from(vec![1.005]))),
+        ("d", Arc::new(Float64Array::from(vec![1.005]))),
+    ])
+    .unwrap();
+    table.append([batch]).await.unwrap();
+
+    let commit_path = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|e| e == "commit"))
+        .unwrap();
+    let mut commit =
+        HoodieCommitMetadata::from_avro_bytes(&std::fs::read(&commit_path).unwrap()).unwrap();
+    let decimal = r#"{"type":"bytes","logicalType":"decimal","precision":10,"scale":2}"#;
+    let schema = format!(
+        r#"{{"type":"record","name":"r","fields":[{{"name":"id","type":"string"}},
+            {{"name":"f","type":["null",{decimal}]}},{{"name":"d","type":["null",{decimal}]}}]}}"#
+    );
+    let extra_metadata = commit.extra_metadata.as_mut().unwrap();
+    extra_metadata.insert("schema".to_string(), schema);
+    std::fs::write(&commit_path, commit.to_avro_bytes().unwrap()).unwrap();
+
+    let table = Table::new(path).await.unwrap();
+    for column in ["f", "d"] {
+        for (value, files) in [("1.01", 1), ("1.00", 0)] {
+            let options = ReadOptions::new()
+                .with_filters([(column, "=", value)])
+                .unwrap();
+            let slices = table.get_file_slices(&options).await.unwrap();
+            assert_eq!(slices.len(), files, "{column} = {value}");
+            let batches = table.read(&options).await.unwrap();
+            let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+            assert_eq!(rows, files, "{column} = {value}");
+        }
+    }
 }

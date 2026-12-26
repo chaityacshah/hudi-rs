@@ -427,15 +427,16 @@ pub(crate) fn evolve_array(src: &ArrayRef, target_field: &FieldRef) -> Result<Ar
             arrow_cast::cast(src, &DataType::Utf8)
                 .map_err(|e| CoreError::Schema(format!("evolution int->utf8: {e}")))
         }
-        // Through the decimal string, as both Java paths do: 1.005 as a double is a
-        // little less than 1.005, so rounding the double itself gives 1.00.
+        // Through the decimal string, as Java's row reader does: 1.005 as a double is a
+        // little less than 1.005, so rounding the double itself gives 1.00. Spark's
+        // vectorized reader widens a float to a double first, so it reads 1.005f as 1.00.
         (DataType::Float32 | DataType::Float64, DataType::Decimal128(_, scale)) => {
-            cast_strict(&floats_to_decimal_strings(src, *scale)?, tt)
+            cast_strict(&floats_to_decimal_strings(src, *scale)?, target_field)
         }
         (
             DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64,
             DataType::Decimal128(_, _),
-        ) => cast_strict(src, tt),
+        ) => cast_strict(src, target_field),
         (DataType::Decimal128(_, _), DataType::Utf8) => {
             let plain = arrow_cast::cast(src, &DataType::Utf8)
                 .map_err(|e| CoreError::Schema(format!("evolution decimal->utf8: {e}")))?;
@@ -652,13 +653,18 @@ pub(crate) fn evolve_array(src: &ArrayRef, target_field: &FieldRef) -> Result<Ar
 }
 
 /// Cast that fails on a value `target` cannot hold, where `arrow_cast::cast` gives null.
-fn cast_strict(src: &ArrayRef, target: &DataType) -> Result<ArrayRef> {
+fn cast_strict(src: &ArrayRef, target: &FieldRef) -> Result<ArrayRef> {
     let options = CastOptions {
         safe: false,
         ..Default::default()
     };
-    cast_with_options(src, target, &options)
-        .map_err(|e| CoreError::Schema(format!("evolution cast to {target}: {e}")))
+    cast_with_options(src, target.data_type(), &options).map_err(|e| {
+        CoreError::Schema(format!(
+            "evolution: cannot read column '{}' as {}: {e}",
+            target.name(),
+            target.data_type()
+        ))
+    })
 }
 
 /// Java `BigDecimal.toString` semantics for a decimal printed without an exponent:
@@ -1271,7 +1277,8 @@ mod tests {
             Arc::new(Int32Array::from(vec![100])),
             Arc::new(Int64Array::from(vec![100])),
         ] {
-            assert!(evolve(src, target.clone()).is_err());
+            let error = evolve(src, target.clone()).unwrap_err().to_string();
+            assert!(error.contains("column 'c'"), "{error}");
         }
     }
 
